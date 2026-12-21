@@ -1,0 +1,19 @@
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.6
+    hooks:
+      - id: ruff
+        name: ruff quality checks
+        args: [--show-fixes]
+      - id: ruff-format
+        name: ruff format check
+        args: [--check]
+
+  - repo: local
+    hooks:
+      - id: adapter-contract-lint
+        name: adapter contract lint
+        entry: python scripts/lint_adapters.py
+        language: system
+        pass_filenames: false
+        types: [python]

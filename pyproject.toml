@@ -1,0 +1,294 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "exnodefactory"
+version = "0.1.0"
+description = "ExNodeFactory - Execution Node Blueprint for Safe Unit Operations in Self-Driving Laboratories"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "ExNodeFactory Team" }
+]
+keywords = [
+    "laboratory-automation",
+    "execution-node",
+    "exnode",
+    "sila2",
+    "orchestration",
+    "self-driving-lab",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+]
+
+dependencies = [
+    "pydantic>=2.5.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "pre-commit>=3.7.0",
+    # PINNED, not a floor. CI (`uvx ruff@0.8.6`) and .pre-commit-config.yaml both
+    # pin 0.8.6, so a range here lets `uv sync` install a newer ruff that
+    # disagrees with the gate: 0.15.15 reports findings 0.8.6 does not have and
+    # reformats 17 files it considers correct, so running `ruff format` locally
+    # breaks CI. Bump this, the pre-commit rev and the CI pin together.
+    "ruff==0.8.6",
+    "mypy>=1.9.0",
+]
+api = [
+    "fastapi>=0.110.0",
+    "uvicorn>=0.27.0",
+    "python-dotenv>=1.0.0",
+]
+db = [
+    "sqlalchemy>=2.0.0",
+    "pg8000>=1.30.0",
+    "tzdata>=2024.1",
+    "tzlocal>=5,<6",
+]
+mqtt = [
+    "paho-mqtt>=2.0.0",
+]
+mcp = [
+    "fastmcp>=0.1.0",
+]
+prefect = [
+    "prefect>=3.6.28",
+    "httpx>=0.27.0",
+]
+sila2 = [
+    "sila2>=0.10.0",
+]
+# Inheco Scila incubator via pylabrobot TCP (PLR_inheco driver)
+incubator = [
+    "pylabrobot[sila]>=0.2.0",
+]
+all = [
+    "exnodefactory[api,db,mqtt,mcp,prefect,sila2,dev,incubator]",
+]
+
+[project.urls]
+Repository = "https://github.com/AccelerationConsortium/exnode"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/execution_node"]
+# `packages` ships the whole tree, non-.py files included. Docs live under the
+# top-level docs/; this keeps a docs/ directory inside the package (an ExNode
+# Type's notes, say) from reaching the built wheel.
+exclude = ["**/docs/"]
+
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "tests", "templates", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "A",      # flake8-builtins
+    "ARG",    # flake8-unused-arguments
+    "ASYNC",  # flake8-async
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "F",      # Pyflakes
+    "I",      # isort
+    "B",      # flake8-bugbear
+    "C4",     # flake8-comprehensions
+    "C90",    # mccabe complexity
+    "DTZ",    # flake8-datetimez
+    "ERA",    # eradicate commented-out code
+    "N",      # pep8-naming
+    "PERF",   # Perflint
+    "PIE",    # flake8-pie
+    "PL",     # Pylint rules
+    "RET",    # flake8-return
+    "RUF",    # Ruff-specific rules
+    "S",      # flake8-bandit security checks
+    "SIM",    # flake8-simplify
+    "T20",    # flake8-print
+    "TCH",    # flake8-type-checking
+    "TRY",    # tryceratops exception style
+    "UP",     # pyupgrade
+]
+# Rules disabled because they are wrong *for this codebase*, not because they are
+# inconvenient. Each entry states what was checked before switching it off; if the
+# reason stops holding, delete the line. Anything genuinely fixable was fixed
+# instead of listed here.
+ignore = [
+    "PLR2004", # Magic values are common in hardware protocol constants and tests.
+
+    # Raise sites carry the operator-facing message: "Gripper limited to 85.0 mm at
+    # position X". Moving 223 of those into exception classes would either flatten
+    # the detail or need a class per message, and tests assert on the text.
+    "TRY003",
+
+    # An ExNode process serves exactly one device on one executor thread (see
+    # docs/ARCHITECTURE.md), so `_DRIVER` / `_db_manager` module state IS the
+    # design, not accidental global mutation.
+    "PLW0603",
+
+    # Fires on section-divider banners and prose that merely looks like code
+    # ("# Dict[resource_name, ...]", "# pick_phase: move_to(source) + pick").
+    # Every non-template hit was checked and none was dead code; in
+    # templates/ the commented blocks are the instructions a generated node
+    # follows.
+    "ERA001",
+
+    # Wants `return` moved out of `try` into `else`. Semantically neutral here,
+    # so touching 31 control-flow sites would buy nothing and risk something.
+    "TRY300",
+
+    # Best-effort paths where failing IS the fallback: optional timezone probing,
+    # setting device status during shutdown. Logging every one of them would bury
+    # real errors in noise.
+    "S110",
+
+    # try/except inside retry loops is the point — each attempt must be able to
+    # fail without aborting the loop.
+    "PERF203",
+
+    # Degree signs, en dashes and arrows in prose are deliberate; this repo
+    # documents hardware in units and ranges.
+    "RUF001",
+    "RUF002",
+    "RUF003",
+
+    # Exception names are public API (`UnitOperationTimeout`). Renaming them for
+    # a suffix convention would break callers.
+    "N818",
+
+    # `raise` inside `try` is used deliberately to route into the local handler
+    # that logs and re-raises with device context attached.
+    "TRY301",
+
+    # A pydantic validator must raise ValueError (not TypeError) to become a
+    # ValidationError.
+    "TRY004",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 8
+max-branches = 12
+max-returns = 6
+max-statements = 50
+
+[tool.ruff.lint.per-file-ignores]
+# Every entry records what was verified before the rule was switched off for that
+# path. Complexity entries are grandfathered legacy, not permission for new code.
+
+"**/__init__.py" = [
+    "F401", # __init__ modules often intentionally re-export public symbols.
+    "E402", # Driver sub-modules import at the bottom, after the registry exists.
+]
+"tests/**/*.py" = [
+    "S101", # pytest uses assert statements.
+    # Fixtures are often requested for their side effect and ordering (a `db`
+    # fixture patches the DB accessor before `tree` builds one), so the parameter
+    # is required but never read.
+    "ARG001",
+    "ARG002",
+    "ARG005",
+    # Test names quote the command under test: test_home_sends_home_and_waitForEom.
+    "N802",
+    "N806",
+]
+"**/drivers/*.py" = [
+    # Driver methods must match the base-class signature exactly so any driver is
+    # substitutable; a mock that ignores `timeout_s` still has to accept it.
+    "ARG001",
+    "ARG002",
+]
+"**/adapters/prefect.py" = [
+    # A Prefect task mirrors ONE REST request body, parameter for parameter --
+    # that is the adapter contract (validate, call one endpoint, return). Folding
+    # a nine-field body into an options object would be a semantic transformation,
+    # which the contract explicitly forbids, and it would make the task signature
+    # stop matching the endpoint it wraps. flows/ carries the same exemption for
+    # the same reason.
+    "PLR0913",
+]
+"**/adapters/rest.py" = [
+    # `request: Model = Model()` in a route signature is FastAPI's documented way
+    # to make a body optional; B008's advice does not apply to it.
+    "B008",
+]
+"**/adapters/mcp.py" = [
+    # FastMCP is optional, so its import sits behind a guard partway down the file.
+    "E402",
+    "C901",
+    "PLR0913",
+    "PLR0915",
+]
+"**/primitives.py" = [
+    "E402",
+    # Base-class defaults and abstract stubs must declare the full signature
+    # even when the default body ignores an argument.
+    "ARG002",
+]
+"**/resource_manager.py" = ["E402"]
+# print() is the user interface of a CLI, a deploy script and a Prefect flow.
+"scripts/**/*.py" = ["T201"]
+"flows/**/*.py" = ["T201", "PLR0913"]
+"templates/**/*.py" = [
+    "T201",
+    "S101",
+    "ARG001", # Stub handlers keep the real signature for the generated node to fill in.
+]
+"**/__main__.py" = [
+    "T201",
+    # A fixed argv list ("prefect worker start --pool ..."), no shell, no caller input.
+    "S603",
+    # A containerised service has to bind every interface; EXNODE_API_HOST overrides it.
+    "S104",
+]
+
+# Values always travel as bound parameters; only code-authored clause fragments
+# and literal column names are interpolated. Checked site by site.
+"src/execution_node/api.py" = [
+    "S608",
+    "C901",
+    "ARG001", # FastAPI passes `app` to the lifespan handler whether it is used or not.
+]
+"src/execution_node/core/task_manager.py" = ["S608"]
+"src/execution_node/core/database.py" = [
+    "N806", # One local mirrors the DB-API name it wraps.
+]
+"src/execution_node/adapters/rest/base.py" = ["B008", "C901"]
+"src/execution_node/adapters/mcp/base.py" = ["E402", "C901"]
+"src/execution_node/core/driver_sessions.py" = ["C901"]
+"src/execution_node/ex_node_types/centrifuge/service.py" = ["C901", "PLR0912", "PLR0915"]
+# Driver module names match the vendor SDKs they wrap (PyLabRobot).
+"src/execution_node/ex_node_types/incubator/drivers/PLR_inheco.py" = ["N999"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "auto"
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_return_any = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+pythonpath = ["src"]

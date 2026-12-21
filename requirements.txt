@@ -1,0 +1,8 @@
+# ExNodeFactory API runtime (install with: pip install -r requirements.txt)
+# For full optional deps use: pip install -e ".[api,db]"
+pydantic>=2.5.0
+fastapi>=0.110.0
+uvicorn>=0.27.0
+python-dotenv>=1.0.0
+sqlalchemy>=2.0.0
+pg8000>=1.30.0

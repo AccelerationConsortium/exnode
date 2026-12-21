@@ -1,0 +1,245 @@
+name: Code Quality
+
+# Gating philosophy (read before editing):
+#
+# The repo carried pre-existing debt (≈2031 ruff findings, ≈641 mypy-strict
+# errors, most files unformatted). A "fail on any finding" gate would have
+# red-X'd every PR on day one, so this workflow is a RATCHET:
+#
+#   • ENFORCED NOW (blocking)  — tests on multiple Python versions, the
+#     adapter-contract lint, the frontend build + unit tests, the lockfile
+#     check, ruff on *changed* Python files, and ruff over the whole repo.
+#   • REPORT-ONLY (non-blocking) — mypy --strict only. Delete a job's
+#     `continue-on-error: true` when you want it to start blocking.
+#   • OPT-IN (skipped without a secret) — Snyk and SonarCloud.
+#
+# Net effect: the ruff debt is gone (0 findings, 0 format diffs) and neither a
+# new violation nor a regression in an untouched file can be merged. The only
+# category still grandfathered is mypy-strict, plus the per-file ignores in
+# pyproject.toml, each of which records why it is there.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ===========================================================================
+  # ENFORCED — these pass today and block the merge / Docker build.
+  # ===========================================================================
+
+  python-tests:
+    name: Tests (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Multi-version: catch version-specific breakage. Tests the declared
+        # floor (3.10 -- the ActiveX lab PCs, where 32-bit 3.11+ is rare), the
+        # version the Dockerfiles deploy (3.11), and the newest (3.13). 3.12 is
+        # omitted: it sits between two tested versions.
+        python: ["3.10", "3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      # --python on BOTH steps. With it only on `uv run`, the sync resolved
+      # against the runner's default interpreter and the run could re-resolve
+      # outside the --locked guarantee, so a leg did not demonstrably test the
+      # version it advertises.
+      - name: Sync dependencies (locked)
+        run: uv sync --extra all --locked --python ${{ matrix.python }}
+      - name: Run test suite
+        run: uv run --no-sync --python ${{ matrix.python }} pytest -q
+
+  adapter-contract:
+    name: Adapter contract lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --extra all --locked
+      - name: Adapter contract (translation-only) check
+        run: uv run python scripts/lint_adapters.py
+
+  lockfile:
+    name: Lockfile up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Verify uv.lock matches pyproject.toml
+        run: uv lock --check
+
+  ruff-new-code:
+    name: Ruff (changed files — blocking)
+    runs-on: ubuntu-latest
+    # This is the gate that actually blocks. It fails listing only the files the
+    # contributor changed, so their own findings are obvious rather than buried in
+    # the repo-wide report below.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v5
+      - name: Lint & format-check only the changed Python files
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="origin/${{ github.base_ref }}"
+            git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          files=$(git diff --name-only --diff-filter=ACM "$base"...HEAD -- '*.py' || true)
+          if [ -z "$files" ]; then
+            echo "No changed Python files — nothing to check."
+            exit 0
+          fi
+          echo "Changed Python files:"; echo "$files"
+          uvx ruff@0.8.6 check $files
+          uvx ruff@0.8.6 format --check $files
+
+  frontend:
+    name: Frontend (lint + types + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci
+      - name: ESLint
+        run: npm run lint
+      # `tsc --noEmit` alone checked NOTHING: ui/tsconfig.json is a solution file
+      # ("files": [] plus references), and --noEmit ignores project references.
+      # The job passed for as long as it existed while 44 real errors accumulated.
+      # `-b` builds the referenced projects, so app and node code are both checked.
+      - name: TypeScript type-check
+        run: npx tsc -b --force
+      # The vitest suite existed but was never wired in, so its regression guards
+      # only ever ran on a developer's machine.
+      - name: Unit tests
+        run: npm test
+      - name: Production build
+        run: npm run build
+
+  # ===========================================================================
+  # REPORT-ONLY — visible but non-blocking. Remove `continue-on-error: true`
+  # to enforce, once each category is driven to zero.
+  # ===========================================================================
+
+  ruff-full:
+    name: Ruff (whole repo — blocking)
+    runs-on: ubuntu-latest
+    # Blocking. The objection to a whole-repo gate is that it can fail a PR over a
+    # file its author never opened -- but the repo sits at zero findings and zero
+    # format diffs, and ruff is pinned (0.8.6 here and in .pre-commit-config.yaml),
+    # so that cannot happen spontaneously.
+    #
+    # It also closes a real gap in `ruff-new-code`, which filters the diff to
+    # '*.py'. Loosening a per-file-ignore in pyproject.toml can therefore expose
+    # findings across many untouched files without the changed-files gate ever
+    # seeing them. Only a whole-repo run catches that.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uvx ruff@0.8.6 check . --output-format=github
+      - run: uvx ruff@0.8.6 format --check .
+
+  mypy:
+    name: mypy --strict (report only)
+    runs-on: ubuntu-latest
+    continue-on-error: true # TODO: remove once mypy-strict reaches zero errors
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv sync --extra all --locked
+      - run: uv run mypy src/execution_node
+
+  # ===========================================================================
+  # SECURITY
+  # ===========================================================================
+
+  dependency-audit:
+    name: Dependency audit (pip-audit)
+    runs-on: ubuntu-latest
+    # Blocking, and deliberately WITHOUT `|| true` — a known-vulnerable
+    # dependency fails the build. If a transitive CVE has no fix yet, add an
+    # explicit, reviewed `--ignore-vuln <ID>` here rather than silencing all.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Export resolved requirements
+        run: |
+          uv export --format requirements-txt --no-emit-project --all-extras \
+            > /tmp/reqs.txt
+      - name: Audit
+        run: uvx pip-audit -r /tmp/reqs.txt
+
+  snyk:
+    name: Snyk (opt-in)
+    runs-on: ubuntu-latest
+    # Token declared at job level so the step-level `if` can read it.
+    # Skips automatically until SNYK_TOKEN is added to repo secrets.
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Snyk dependency scan (severity threshold = high)
+        if: ${{ env.SNYK_TOKEN != '' }}
+        uses: snyk/actions/python@master
+        with:
+          args: --severity-threshold=high --file=pyproject.toml
+      - name: Note when Snyk is not configured
+        if: ${{ env.SNYK_TOKEN == '' }}
+        run: echo "SNYK_TOKEN not set — skipping Snyk. Add the secret to enable."
+
+  sonarcloud:
+    name: SonarCloud (opt-in)
+    runs-on: ubuntu-latest
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Sonar needs full history for new-code/blame analysis
+      - name: SonarCloud scan
+        if: ${{ env.SONAR_TOKEN != '' }}
+        uses: SonarSource/sonarqube-scan-action@v4
+      - name: Note when SonarCloud is not configured
+        if: ${{ env.SONAR_TOKEN == '' }}
+        run: echo "SONAR_TOKEN not set — skipping SonarCloud. Add the secret + sonar-project.properties to enable."
+
+  # ===========================================================================
+  # DOCKER — only build images when the enforced gates are green.
+  # ===========================================================================
+
+  docker-build:
+    name: Docker build (gated on tests + lint)
+    runs-on: ubuntu-latest
+    needs: [python-tests, adapter-contract, frontend, ruff-new-code, ruff-full, lockfile]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build API image
+        run: docker build -f docker/api/Dockerfile -t exnode-api:ci .
+      - name: Build UI image
+        run: docker build -f ui/Dockerfile -t exnode-ui:ci ui

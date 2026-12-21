@@ -1,0 +1,1111 @@
+# cursor.rules
+# Normative rules for AI-assisted development
+# This file is authoritative and must be followed by all generated code.
+
+############################################################
+# ONBOARDING QUESTIONS (ASK USER FIRST)
+############################################################
+
+# Before generating code for a new ExNode Type or integration,
+# ASK the user the following questions:
+
+# 1. NEW EXNODE TYPE OR NEW DRIVER? (CRITICAL - ASK FIRST)
+#    - "Are you adding a NEW device category (new ExNode Type) or a 
+#       NEW hardware variant of an EXISTING device category (new Driver)?"
+#    
+#    Examples:
+#      - NEW ExNode Type: Adding an "Incubator" when none exists
+#      - NEW Driver: Adding "Beckman Centrifuge" to existing Centrifuge ExNode Type
+#    
+#    If NEW DRIVER for existing ExNode Type:
+#      - Create driver in: ex_node_types/{exnode_type}/drivers/{driver_name}.py
+#      - Inherit from the ExNode Type's base driver class
+#      - Register driver in drivers/__init__.py
+#      - NO new ExNode Type folder needed
+#      - A new vendor or model for a category the repo already has is always a
+#        new driver, never a new package (a Sorvall centrifuge goes in
+#        centrifuge/drivers/, a Thermo incubator in incubator/drivers/).
+#
+#    If NEW ExNode Type:
+#      - Create full package in: ex_node_types/{new_exnode_type}/
+#      - Include: __init__.py, primitives.py, service.py, drivers/, adapters/
+
+# 2. DATABASE CHOICE
+#    - "Do you have an existing database, or should I use the local PostgreSQL?"
+#    - If existing: ask for connection details and schema documentation
+#    - If local: use docker-compose.yaml (db service)
+
+# 3. UI AND API
+#    - The UI requires FastAPI by default for the REST adapter
+#    - "Will you use the ExNodeFactory UI? (Yes/No)"
+#      - If Yes: FastAPI REST adapter is REQUIRED
+#      - Generate adapters/rest.py for the ExNode Type
+#    - FastAPI provides: /api endpoints, WebSocket support, OpenAPI docs
+
+# 4. ADDITIONAL ADAPTERS
+#    - "Do you need additional protocol adapters beyond REST?"
+#      - MCP (for AI tool integration with Claude, etc.)
+#      - SiLA 2 (for SiLA-compliant lab systems)
+#      - Prefect (for workflow orchestration)
+#    - MCP is recommended for AI-assisted lab operations
+#    - Enable chosen adapter(s) in docker-compose.yaml
+
+# 5. DEVICE INTEGRATION
+#    - "Are you integrating with an existing SiLA 2 server (inbound) or
+#       exposing via SiLA 2 (outbound), or both?"
+
+# 6. UI CUSTOMIZATION
+#    - "Do you need custom control panels for this ExNode Type?"
+#      - If Yes: create pages under ui/src/pages/controls/ (never inside the
+#        ExNode package)
+#      - Register in ui/src/exnode-registry/<type>.ts and index.ts
+
+# 7. GUIDE DOC (REQUIRED FINAL STEP — NEW ExNode Type OR NEW driver)
+#    Copy templates/docs/EXNODE_GUIDE_TEMPLATE.md to
+#    docs/{DEVICE_SLUG}_EXNODE_GUIDE.md and fill it in. This is a deliverable,
+#    not a courtesy: whoever deploys the ExNode is usually not whoever built it,
+#    and what they need most is not in the code -- which seed values are
+#    placeholders, what the E-stop does PHYSICALLY, and which operations have
+#    never been run on real hardware. It must cover:
+#      - what the ExNode does, and what it deliberately does not
+#      - the file map (delete rows for files you did not create)
+#      - every UO: priority, timeout, per-driver support, UNSUPPORTED_OPERATIONS
+#      - E-stop behaviour stated physically, not by return code
+#      - next steps: seed edits, applying a seed to a RUNNING database,
+#        verifying discovery resolved, mock-first run, phased hardware bring-up
+#      - known gaps, DATED, distinguishing unimplemented / implemented-but-
+#        never-run / verified -- a reader cannot tell these apart from source
+#      - a symptom->cause table
+#    Status must be accurate over encouraging: never touched the device means
+#    "Mock-verified", not "complete".
+
+############################################################
+# TERMINOLOGY (CRITICAL - MANDATORY)
+############################################################
+
+# EXECUTION NODE NAMING
+- The term "Execution Node" refers ONLY to a control and automation construct.
+- NEVER use the standalone term "Cell" in code, documentation, or UI.
+- ALWAYS use one of the following qualified forms:
+  - "Execution Node" (full form, preferred in documentation)
+  - "ExNode" (short form, acceptable in UI labels)
+  - "ex_node" (code identifiers, snake_case)
+  - "ExNode" or "Exnode" (code identifiers, PascalCase)
+- Directory/module names MUST use "ex_node" prefix:
+  - ex_node_types/  (NOT node_types/)
+  - ex_node_instances/  (NOT node_instances/)
+
+# BIOLOGICAL ENTITIES
+- Biological entities must be referred to explicitly as:
+  - biological_cell
+  - biological_sample
+  - cell_line
+  - organoid
+  - tissue
+- Do NOT rename biological concepts to avoid collisions.
+
+# UI LABELS
+- In UI, use "Execution Node" or "ExNode" (never just "Cell")
+- Examples:
+  - "Execution Nodes" (page title)
+  - "ExNode Status" (short label)
+  - "Total ExNodes" (stat card)
+  - FORBIDDEN: "Cells", "Cell Status", "Total Cells"
+
+############################################################
+# CORE ARCHITECTURAL INVARIANTS
+############################################################
+
+- Execution Nodes are the minimal autonomous execution authorities.
+- Execution Nodes execute ONLY:
+  - Primitives
+  - Unit Operations
+- Flows and Workflows are OUTSIDE the Execution Node.
+- Execution Nodes NEVER call each other directly.
+- Cross-node coordination happens ONLY in external workflows.
+
+############################################################
+# EXNODE TYPES VS EXNODE INSTANCES
+############################################################
+
+- Execution Node Types (ExNode Types) are defined in CODE.
+  - Location: src/execution_node/ex_node_types/{exnode_name}/
+- Execution Node Instances (ExNode Instances) are defined in DATA (database or config).
+- Do NOT create new repositories for new Execution Nodes.
+- Implement new behavior as a new ExNode Type inside the same codebase.
+- Hardware-specific details MUST be loaded from the database.
+- NEVER hardcode device serial numbers, ports, or IPs in code.
+
+# EXNODE TYPE PACKAGE STRUCTURE
+- Each ExNode Type is a self-contained package:
+  - __init__.py:       Metadata (DEVICE_ROLES, UNIT_OPERATIONS)
+  - primitives.py:     Base driver class / hardware interface
+  - drivers/           Hardware-specific driver implementations
+    - <vendor>.py      e.g., PLR_inheco.py, the incubator's Inheco SCILA driver
+    - mock.py          Mock driver for testing
+  - service.py:        Unit operation handlers (driver-agnostic)
+  - adapters/rest.py:  FastAPI routes (REQUIRED for UI)
+  - adapters/mcp.py:   MCP tools (optional)
+  - adapters/sila2.py: SiLA 2 features (optional)
+  - constants.py:      DEVICE_CATEGORY, TASK_TYPE_MAP, TIMEOUT_<OP> and
+                       TIMEOUT_<OP>_GUARD, resource names
+- Start from templates/exnode_type/ (copy it to ex_node_types/<name>/ and fill
+  the {EXNODE_NAME}, {exnode_name}, {ExNode Name} and {category} placeholders).
+  __init__.py sets EXNODE_TYPE_NAME, EXNODE_DISPLAY_NAME, EXNODE_TYPE_VERSION,
+  DEVICE_ROLES and UNIT_OPERATIONS (description, priority, timeout_s and typed
+  parameters; the dashboard and MCP read it).
+- Use the registry in ex_node_types/__init__.py for discovery.
+- No UI code lives inside the ExNode package. UI pages go in
+  ui/src/pages/controls/ and register via ui/src/exnode-registry/<type>.ts,
+  index.ts, SUPPORTED_EXNODES and dbCategoryToExnodeName in
+  ui/src/lib/exnodeTypes.ts, and EXNODE_DEVICE_CATEGORIES in
+  ui/src/lib/exnodeDeviceCategories.ts; API calls go in ui/src/lib/api.ts.
+  Two tests in tests/test_api.py fail until the UI maps know the type, which is
+  expected. Hide controls the driver does not support using
+  supported_operations from /status.
+- Code and comments under src/execution_node/core/ never name a specific
+  ExNode Type, vendor or device. Type-specific knowledge belongs in the type's
+  package, so core stays reusable.
+
+# RESERVED NAMES
+- Route and operation names reserved by the shared router: status, connect,
+  disconnect, stop, release_e_stop, ready. A device operation that means "stop
+  moving" must not be called stop, because stop is the P0 emergency stop; use a
+  specific name such as stop_shaking.
+
+# SHARED SLOT NAMES
+- Give a slot where one ExNode hands a plate to another the same name on every
+  node in your deployment, from one constant (the repo's types use
+  TRANSFER_STATION = "Transfer-Station"). Resource managers find slots by name,
+  so the constant and its storage_locations row change together.
+
+# EXNODE TYPES VS DRIVERS (IMPORTANT)
+- An ExNode Type defines a CLASS of device with standard Unit Operations
+- A Driver implements hardware-specific communication for a vendor/model
+- Example:
+  - ExNode Type: "centrifuge" (defines spin, load_plate, unload_plate)
+  - Driver: "sorvall" (a Sorvall centrifuge implementation)
+  - Driver: "beckman" (Beckman centrifuge implementation)
+  - Driver: "mock" (Simulator for testing)
+- The database configuration specifies which driver to use per device
+- One ExNode Type can support MULTIPLE hardware vendors
+- Drivers are selected at runtime based on device configuration
+
+# FASTAPI REST ADAPTER (REQUIRED FOR UI)
+- The UI communicates via FastAPI REST endpoints
+- Use the GENERIC adapter base: execution_node.adapters.rest
+- ExNode Types extend with custom request models
+- Standard endpoints (auto-generated; mounted at /{exnode}/... on the API, NO /api
+  prefix. The /api/{exnode}/... form only works through the UI proxy, which strips /api):
+  - GET  /{exnode}/status
+  - POST /{exnode}/connect
+  - POST /{exnode}/disconnect
+  - POST /{exnode}/stop
+  - POST /{exnode}/{unit_operation}
+  - GET  /{exnode}/ready           (when ready_handler is set)
+  - POST /{exnode}/release_e_stop  (when release_handler is set)
+- GET routes answer from memory only. Anything that touches hardware, opens a
+  camera, writes a task or reaches _run_tracked is a POST, because browsers,
+  health checks and OpenAPI tools call GETs unprompted.
+- /{exnode}/ready (from service.get_ready_status) MUST publish ready, driver,
+  driver_type, driver_initialized and session_device_id. The UI scopes its
+  Resources, Tasks and Logs pages on session_device_id;
+  tests/test_api.py::TestReadyStatusContract enforces it.
+- Agent/process health endpoints are top-level:
+  - GET /ready
+  - GET /status
+  (Do not prepend /api for these two global health endpoints.)
+- ExNode command endpoints may accept `simulator: bool` in request body.
+  - When `simulator=true`: execute through normal executor/task/log/status path,
+    but DO NOT dispatch physical device commands.
+  - Return simulator metadata in response:
+    - `simulator: true`
+    - `simulator_status: "executor_acknowledged"`
+
+# CREATING AN EXNODE REST ADAPTER
+- Import from: execution_node.adapters.rest
+- Define custom Pydantic request models extending BaseUnitOpRequest
+- Create router via create_exnode_router(ExNodeRouterConfig(...))
+- Example:
+#   from execution_node.adapters.rest import create_exnode_router, ExNodeRouterConfig
+#   config = ExNodeRouterConfig(
+#       exnode_name="my_device",
+#       unit_operations={"do_something": MyRequest}
+#   )
+#   router = create_exnode_router(config)
+- Opt-in router options (unset means the route is generated exactly as before):
+  - connect_request_model / connect_response_model: the type's own connect
+    fields, instead of deleting the generated /connect and writing one by hand
+  - release_handler / release_response_model: generates POST /release_e_stop
+  - ready_handler: generates GET /ready
+  The template (templates/exnode_type/adapters/rest.py) uses all of them; follow
+  it for a new type. Older types that delete /connect and hand-mount release
+  and ready still work.
+- An operation that returns data MUST answer with OperationResponse (from
+  execution_node.adapters.rest), or a subclass named for the type. FastAPI
+  filters a reply to its declared model, so a route declared as plain
+  CommandResponse silently drops every field beyond the standard ones. Copy
+  only the result's non-standard keys onto it.
+- Build StatusResponse field by field, never StatusResponse(**service_dict):
+  an integer state and a missing exnode_type give HTTP 500.
+- A request made with nothing connected raises OperationRejected
+  (core/errors.py). The device status goes back to offline or idle, never
+  error, and REST answers success: false with the reason, not HTTP 500. Any
+  other exception is a fault and latches status to error.
+
+############################################################
+# EXECUTION MODEL (THREADING)
+############################################################
+
+- EACH Execution Node MUST have exactly ONE device executor thread.
+- The executor thread:
+  - initializes device connections
+  - owns all hardware handles
+  - executes all primitives serially
+- NO other thread, manager, adapter, or UI may access hardware.
+- Assume all USB, serial, and vendor SDK calls are NOT thread-safe.
+- Which thread is the executor depends on the vendor stack:
+  - Default (serial, network, most SDKs): the API lifespan starts a background
+    executor thread and the driver is built on it. Run with uvicorn.
+  - COM / ActiveX stacks that must live on the process main thread: ship a
+    __main__.py that installs MainThreadExecutor (core/executor.py:
+    start_on_main_thread, run_forever, drain_queue for Qt) and serves HTTP from
+    a background thread. Start it with python -m
+    execution_node.ex_node_types.<type>, not uvicorn. The driver's initialize
+    checks the thread first and refuses, naming that command, when it is not
+    on the main thread. Worked example: OPTION B in
+    templates/exnode_type/__main__.py.
+
+############################################################
+# EXECUTION STATE MODEL
+############################################################
+
+- Implement EXACTLY these execution states:
+  - DISCONNECTED
+  - IDLE
+  - READY
+  - RUNNING
+  - ERROR
+  - E_STOP
+- READY is DISTINCT from IDLE.
+- Unit Operations may ONLY start in READY.
+- Execution state MUST be cached in memory.
+- Status queries MUST NEVER touch hardware.
+
+# INTERNAL EXECUTION STATE vs DB STATUS (IMPORTANT DISTINCTION)
+# These are TWO SEPARATE concepts — do NOT conflate them:
+#
+#   Internal execution state (in-memory, hardware state machine):
+#     DISCONNECTED, IDLE, READY, RUNNING, ERROR, E_STOP
+#     — used to enforce UO preconditions, priority, safety
+#     — cached in process memory only (NOT written to DB)
+#
+#   DB device status (StatusManager → devices.status column):
+#     ready, idle, operational, offline (disconnected), error
+#     — written to DB so operators can observe device state externally
+#     — best-effort, never crashes the operation if DB is unavailable
+#
+# The StatusManager updates `devices.status` based on operation lifecycle,
+# NOT based on the internal execution state machine.
+# Example: internal state can be RUNNING while DB shows 'operational'.
+
+############################################################
+# PRIORITY, CANCELLATION, AND SAFETY
+############################################################
+
+- Priority classes (fixed and mandatory for code in this repo):
+  - P0: EMERGENCY (E_STOP)
+  - P1: MANUAL (UI / CLI)
+  - P2: AUTOMATED (workflow-driven)
+  - P3: SENSOR / BACKGROUND
+- Every UO MUST declare its class (UNIT_OPERATIONS[*]["priority"]). Do NOT add a
+  fifth class or invent a per-type scheme — this vocabulary is what makes task
+  records comparable across ExNodes.
+- "Fixed and mandatory" binds DEVELOPERS. Separately, a DEPLOYMENT may reorder
+  P1/P2/P3 to match local operating policy; that is configuration, not a change
+  to the model. It may NOT reorder, outrank or delay P0 — emergency stop
+  bypasses the queue, always.
+- The following are the TARGET model, NOT current behaviour. Do not write code
+  or docs that assume they hold:
+  - Higher priorities preempt lower priorities  — NOT implemented
+  - Manual commands preempt automation          — NOT implemented
+  - Background runs only when idle              — NOT implemented
+- What IS enforced today: the single executor processes admitted UOs strictly
+  FIFO, so a P1 Manual operation queues behind a running P2 Automated one rather
+  than interrupting it, and a request's `priority` field is informational.
+  Emergency stop bypasses the queue entirely.
+- docs/PRIORITY_AND_SAFETY.md is the AUTHORITY on the priority model, including
+  its "Not yet implemented (planned)" section. Read it before changing anything
+  here, and do not restate preemption as implemented behaviour anywhere else.
+- Sensor tasks MUST NEVER block execution.
+- Cancellation and abort MUST be implemented as primitives.
+- E_STOP MUST bypass all queues and immediately place hardware in a safe state.
+
+############################################################
+# UNIT OPERATIONS
+############################################################
+
+- Primitives:
+  - directly touch hardware
+  - are low-level and device-specific
+- Unit Operations (UOs):
+  - compose primitives
+  - declare required resources
+  - define explicit preconditions
+  - execute atomically within ONE Execution Node
+- A Unit Operation MUST NOT span multiple Execution Nodes.
+- External systems MUST interact with Execution Nodes ONLY via UOs.
+- **Mechanical atomicity**: Every UO implementation MUST use the `@unit_operation` decorator (from `execution_node.core.unit_operation`). The decorator:
+  - forbids `async def` / `await` (raises TypeError at import time)
+  - forbids thread spawning (asserts executor thread identity at entry and exit)
+  - ensures execution on the single executor thread (runs via executor if not already on it)
+- Treat UO atomicity as a runtime invariant, not a guideline.
+- **P0 bypass exception**: Emergency operations (E_STOP, stop_spin) MUST NOT use `@unit_operation` because the executor thread may be blocked by the operation being interrupted. P0 operations run on the caller's thread and signal the executor thread via shared state (`_init_state`). They MUST:
+  - set `_init_state` to break any active `_wait_status` loop
+  - call `fail_running_tasks()` to mark in-flight DB tasks as failed
+  - set the driver state to E_STOP or READY as appropriate
+- **Every latchable ExNode MUST provide a release.** An ExNode that exposes
+  `/stop` MUST also expose `/release_e_stop`, backed by a `release_e_stop()` in
+  `service.py`. The shared header offers RELEASE for every ExNode it can latch
+  without asking whether the node implements one, so a missing route answers
+  404 and an operator is latched with no way out of the UI.
+  tests/test_exnode_contracts.py::TestEveryStoppableExNodeCanBeReleased
+  checks this across the app. The MCP surface needs a release tool next to
+  its stop tool too.
+  `stop` is never a `@unit_operation`. `release_e_stop` MUST NOT be one
+  when `stop` can interrupt work still running on the executor, because
+  queueing the recovery behind the operation being recovered from makes a
+  latched node unrecoverable (the centrifuge and the template leave it
+  undecorated). It MUST tear the session down rather than
+  reset a flag, so `connect` builds a clean one: disconnect and release clear
+  the driver, driver name and bound device id, so /ready stops reporting a
+  held device. It MUST NOT re-assert resource state the emergency stop made
+  unknowable.
+- `abort` / `acknowledge_error` move ERROR to IDLE, never straight to READY
+  (docs/STATE_MODEL.md); operations are refused until a disconnect and a fresh
+  connect. An E_STOP stays latched until `release_e_stop`.
+- Do not call get_executor() / executor.call(...) by hand in a service; the
+  `@unit_operation(timeout_s=..._GUARD)` decorator dispatches to the executor.
+  TIMEOUT_<OP> is the driver budget and TIMEOUT_<OP>_GUARD, the decorator
+  budget, must be larger.
+- get_status reads cached fields only, never the device: it runs off the
+  executor, concurrently with operations.
+
+############################################################
+# RESOURCE MANAGEMENT
+############################################################
+
+- Exclusive physical resources MUST be declared explicitly.
+- Resource acquisition MUST be scoped to the lifetime of a Unit Operation.
+- Do NOT rely on implicit locking or timing assumptions.
+- Resource contention MUST be visible and enforceable.
+
+# RESOURCE MANAGER (OPTIONAL, EXNODE TYPE–SCOPED)
+
+# Add a resource_manager.py when the device has named physical positions
+# (slots, buckets, stations) that require occupancy tracking.
+# Template: templates/exnode_type/resource_manager.py
+# Reference: src/execution_node/ex_node_types/centrifuge/resource_manager.py
+
+# ARCHITECTURE
+# - In-memory state (`self._state` dict) is the runtime authority for READS.
+# - Status/display reads come from memory, NEVER from the database: /status is
+#   polled every few seconds and must not put a query on the DB per poll.
+# - DB (`storage_locations` table) is the shared, cross-ExNode record.
+# - On connect: `_load_from_db()` restores last known state from DB.
+# - `refresh_from_db()` BEFORE any validate_* that gates a PHYSICAL action.
+#   Applies to a manager that READS its state back from storage_locations. A
+#   write-only mirror is exempt (a manager that never SELECTs, pushing state
+#   out and keeping per-resource state in memory), because there is nothing
+#   to refresh from. Give it a read path and the contract starts applying.
+#   This is not optional and it is the one exception to "reads come from
+#   memory". A construction-time-only hydrate means a plate another ExNode
+#   placed and recorded mid-session is invisible until the next connect -- so
+#   cross-ExNode handoff only works if the handoff happens before connect,
+#   which is not a property anyone would design. A robot arm loading a plate
+#   reader carrier or a centrifuge transfer station is the NORMAL case.
+#   Skip the refresh when the validator has nothing to validate (e.g. an
+#   unreserved open, an empty close) so it costs nothing on those paths.
+# - After every state change: `_persist()` writes to DB (best-effort).
+# - If DB is unavailable, operations continue with in-memory state.
+#   `refresh_from_db()` returns a bool and NEVER raises: a DB blip must not
+#   block an operation the last known state can still judge.
+# - Fetch OUTSIDE the lock, apply inside (`_fetch_rows` / `_apply_rows`).
+#   Holding the lock across a round-trip blocks every other reader.
+# - The UI MUST update resources through the resource manager (e.g.
+#   force_set endpoint), NEVER by writing to the DB directly.
+
+# CREATING A RESOURCE MANAGER FOR A NEW EXNODE TYPE
+# When the user describes a device with named positions, ASK:
+#   1. What are the named positions/slots? (e.g. shelf_1..shelf_10, bay_a, bay_b)
+#   2. What are the validation rules per unit operation?
+#      (e.g. "cannot load if slot occupied", "cannot unload if slot empty")
+#   3. What state transitions happen per unit operation?
+#      (e.g. load → source empties, target fills)
+#
+# Then implement:
+#   1. Create resource_manager.py in the ExNode Type package:
+#      - Define resource names and location_number mapping (like _NAME_TO_LOCATION_NUMBER)
+#      - Define default resources (like _DEFAULT_RESOURCES)
+#      - Thread-safe state via threading.Lock
+#      - _fetch_rows() / _apply_rows() — read rows (no lock) / copy into state
+#      - _load_from_db() — read storage_locations on init
+#      - refresh_from_db() -> bool — re-read before physical-action validation;
+#        best-effort, never raises (see ARCHITECTURE above)
+#      - _persist(resource_name) — write single resource to storage_locations
+#      - validate_* methods — call refresh_from_db() first when the check gates a
+#        physical action, then check preconditions from state, raise ResourceConflictError
+#      - apply_* methods — update in-memory state + persist after successful UO
+#      - occupy(name, occupied_by) / release(name) — for external callers (robots, orchestrators)
+#      - force_set(name, is_occupied, occupied_by) — manual override (UI, recovery)
+#      - reset_all() — clear all to empty (recovery)
+#   2. Wire in service.py:
+#      - Import resource manager class and error type
+#      - Initialize in connect/initialize after device_id is known
+#      - Call validate_* BEFORE driver calls in UO implementations
+#      - Call apply_* AFTER successful driver calls
+#   3. Expose REST endpoints in adapters/rest.py:
+#      - GET  /{exnode}/resources        — current state
+#      - POST /{exnode}/resources/occupy  — mark occupied
+#      - POST /{exnode}/resources/release — mark available
+#      - POST /{exnode}/resources/force_set — manual override
+#      - POST /{exnode}/resources/reset   — reset all to empty
+#   4. Seed storage_locations rows for the device (idempotent SQL or auto-seed on startup)
+
+############################################################
+# SENSOR ARCHITECTURE
+############################################################
+
+- Sensors are OBSERVERS, not controllers.
+- Sensor access MUST be mediated by a Sensor Manager.
+- Sensor reads:
+  - may be delayed or skipped
+  - MUST NEVER block execution
+- Sensor data MUST be streamed asynchronously (e.g. MQTT).
+- Sensor logic MUST NOT change execution state directly.
+
+############################################################
+# MANAGERS
+############################################################
+
+- Managers are Execution Node–scoped.
+- Managers MUST NEVER touch hardware directly.
+- Required managers (core, all ExNode Types):
+  - Task Manager
+  - Status Manager
+  - Log Manager
+  - Sensor Manager
+  - Storage Manager
+- Optional manager (ExNode Type–scoped):
+  - Resource Manager — only when device has named physical positions
+    requiring occupancy tracking. See RESOURCE MANAGEMENT section above.
+
+# TASK MANAGER, LOG MANAGER, AND STATUS MANAGER (ALL IMPLEMENTED)
+
+- Use all three core managers in every ExNode service layer:
+    TaskManager   — persists task lifecycle (pending→running→completed/failed)
+    LogManager    — persists structured execution events linked to task_id
+    StatusManager — syncs device status to DB (devices.status)
+- Wire every service operation through `_run_tracked()` — this is the
+  canonical pattern; see centrifuge service for the reference implementation.
+- NEVER silence DB errors — use `_log.warning(...)` in every except block
+  (create_task, mark_*, update_device_status, log_event) so failures are
+  visible in the API terminal and never fail silently.
+
+# TASK TYPE CONSTRAINT (CRITICAL)
+
+- The live `tasks.type` column is constrained to EXACTLY:
+    'manual_command'  — device commands from UI/CLI (initialize, spin, door_open, etc.)
+    'movement'        — physical positioning (home, park, load_plate, unload_plate)
+    'transfer'        — plate/sample transfers
+- DO NOT use 'unit_operation', 'sequence', 'calibration', or any other value.
+  They do not exist in the live DB and will cause a CHECK constraint violation.
+- The 01_example_schema.sql previously listed extra types — treat the live DB as authoritative.
+- Always define a `TASK_TYPE_MAP` (in the type's constants.py) mapping internal
+  op names to one of the three allowed DB values, and give every task_type
+  passed to `_run_tracked` an entry. An unmapped task type is NOT an error: it
+  is silently filed as 'manual_command', which mislabels the task. Only a
+  mapped value outside VALID_TASK_TYPES (core.constants) raises.
+
+# TASK SOURCE CONSTRAINT
+
+- The live `tasks.source` column is constrained to:
+    'manual'                — UI / CLI triggered
+    'api'                   — direct API call
+    'scheduled'             — scheduler triggered
+    'external_orchestrator' — Prefect / workflow triggered
+
+# DEVICE DISCOVERY FALLBACK
+
+- `DatabaseManager.discover_device()` first queries with `device_category` filter
+  (expanded through categories_for, see DEVICE CATEGORIES below).
+- If no match, it falls back to ANY active device on this PC. This last-resort
+  pass is a HAZARD, not a fix: it binds the lowest device id on the host and
+  can pick the wrong device (a device of one type coming up with another
+  type's panel). Never rely on it for a category mismatch; add the mapping to
+  CATEGORY_SYNONYMS instead.
+- If device_id is still None after fallback, task/log writes are silent no-ops.
+- With no device_id in the connect request, discovery names the device this
+  host owns, and that id binds the session and is used for the config lookup.
+
+# DEVICE CATEGORIES
+- Each type has a DEVICE_CATEGORY constant (constants.py): the
+  device_types.category value your database uses for this kind of device. It
+  must be a value your database accepts.
+- A category value maps to one ExNode Type only, or discovery cannot tell two
+  types' devices apart.
+- When your database's word for the category differs from the ExNode Type name,
+  add the mapping in the same change to CATEGORY_SYNONYMS in core/database.py,
+  dbCategoryToExnodeName in ui/src/lib/exnodeTypes.ts and
+  EXNODE_DEVICE_CATEGORIES in ui/src/lib/exnodeDeviceCategories.ts. The three
+  must agree, or discovery binds a different device or the UI draws another
+  type's panel.
+
+# STATUS MANAGER (IMPLEMENTED)
+
+- Use `execution_node.core.StatusManager` to sync device status to `devices.status` in DB.
+- Wire into every ExNode service alongside TaskManager/LogManager.
+- Status values — live DB has valid_device_status CHECK constraint:
+    'ready'        - driver initialised and every precondition met (not a
+                     baseline: a device with no session is 'offline')
+    'idle'         — driver initialised, waiting for commands (after initialize / after op)
+    'operational'  — currently executing an operation
+    'offline'      - no driver session: never connected, disconnected, or the
+                     API restarted (written by seeds, bootstrap and startup)
+    'error'        — fault condition requiring operator attention
+    'maintenance'  — device under maintenance (reserved)
+- Write status only through the DB_STATUS_* constants (core/constants.py) and
+  StatusManager, never a literal, so the vocabulary lives in one place. A
+  disconnected device is written as 'offline' (DB_STATUS_DISCONNECTED). If your
+  database's status CHECK uses different words, change the constants, not the
+  call sites.
+- 01_example_schema.sql constraint:
+    CHECK (status IN ('ready', 'idle', 'operational', 'disconnected', 'error', 'maintenance', 'offline'))
+- StatusManager helpers: .ready() .idle() .operational() .disconnected() .error()
+  (.disconnected() writes 'offline')
+- _run_tracked() status flow:
+    initialize start  → ready()
+    initialize done   → idle()
+    any op start      → operational()
+    any op done       → idle()
+    disconnect done   → disconnected()  (writes 'offline')
+    any exception     → error()  (except OperationRejected, see REST adapter)
+- The _run_tracked() helper in centrifuge service manages all transitions automatically.
+- Verify changes via GET /db/devices → devices[0].status.
+
+# DATABASE HANDLES AND CONNECTION POOLING
+
+- Get every database handle from the core: get_database_manager(
+  device_category=..., source_name=...) keeps one manager per
+  (device_category, source_name).
+- NEVER call create_engine in an ExNode. There is one connection pool per
+  database URL per process, shared by all managers, so a node's connection use
+  stays bounded however many types it hosts; a database server's connection
+  limit is often shared with other applications. Hold a connection only inside
+  `with engine.connect()`.
+
+############################################################
+# STATUS AND STORAGE
+############################################################
+
+- Status MUST be cached and always available.
+- Status queries MUST be non-blocking.
+- Storage Manager MUST:
+  - maintain active in-memory state
+  - persist historical records asynchronously
+- Storage and provenance MUST be exportable.
+
+############################################################
+# DATABASE RULES
+############################################################
+
+- Treat the physical database schema as immutable infrastructure.
+- Do NOT rename or drop existing tables.
+- Ontology and semantics MUST be implemented via:
+  - views
+  - mapping tables
+  - adapters
+- Execution state MUST NOT be stored as live state in the database.
+- The database MUST NOT store live device handles or executor state.
+
+# ONE DATABASE BY DEFAULT
+- An ExNode needs one database, named by DATABASE_URL: devices, device_types,
+  network_pcs, pc_device_connections, storage_locations, tasks and device logs.
+  A new type adds its rows to it through a seed file; it does not need a
+  database of its own.
+- A type's own tables go in the same database, created by a numbered
+  db/NN_*.sql file, unless your deployment chooses otherwise.
+- The core can also be pointed at separate databases when a deployment needs
+  them (for example a shared plate catalogue); that is a deployment decision,
+  described in docs/DB_AND_PERSISTENCE.md, not something a new type requires.
+
+# AN UNREADABLE DEVICE ROW REFUSES THE CONNECT
+- A device row that cannot be read (no database, the query failed, or no such
+  row) MUST refuse the connect by raising DeviceConfigUnreadable (in the
+  template it is an OperationRejected, so the device status is not latched to
+  error). It is never treated as "configures nothing", because that
+  silently means the mock. Pattern: template _load_device_config, incubator
+  _get_device_config.
+- fallback_to_mock defaults to False: a real driver that fails to connect is a
+  failure unless the caller explicitly opts in.
+- A second connect while a session is open is refused.
+
+# DATABASE SETUP
+
+# 1. Start the database container:
+#    docker-compose up -d db
+
+# 2. Apply the schema:
+#    docker exec -i exnode_db psql -U exnode -d exnode < db/01_example_schema.sql
+
+# 3. Create a seed file for your deployment (copy and customize):
+#    cp db/03_centrifuge_seed.sql db/my_lab_seed.sql
+#    # Edit: PC name, IP address, device serial, location
+#    # configuration.driver on the devices row is what sets the driver. The
+#    # comments in db/03 about driver auto-selection from the device type name
+#    # (DEVICE_TYPE_TO_DRIVER) describe a mapping that no longer exists.
+
+# 4. Apply your seed data:
+#    docker exec -i exnode_db psql -U exnode -d exnode < db/my_lab_seed.sql
+
+# 5. Set DATABASE_URL in .env:
+#    DATABASE_URL=postgresql://exnode:exnode_dev@localhost:5432/exnode
+
+# QUICK BOOTSTRAP (for development only)
+# /db/bootstrap creates a MOCK device: it writes no configuration.driver, so
+# the device runs the mock driver, and its default category may not be yours.
+# Never use it to register a real device; write a seed file.
+#   curl -X POST http://localhost:8881/db/bootstrap \
+#     -H "Content-Type: application/json" \
+#     -d '{"pc_name": "my-pc", "device_name": "centrifuge-1", "device_type_name": "Centrifuge", "device_type_category": "centrifuge"}'
+
+# SEED FILE REQUIREMENTS
+# Name it db/NN_<type>_seed.sql (next free number). Resource rows go in
+# db/NN_bootstrap_<type>_resources.sql with names matching the constants.
+# Use a category your database accepts, and match device_types.name to the name
+# your database already uses for that model, character for character: a seed
+# whose type name differs by one word inserts a second type and attaches the
+# device to it.
+# A seed file MUST include (in order):
+# 1. device_types - Device type with the name your database uses (e.g., "MyCentrifuge")
+# 2. network_pcs - The host PC running the API
+# 3. device_ip_addresses - PC IP for auto-discovery (device_type='pc')
+# 4. devices - The device instance with configuration JSONB, which MUST set
+#              "driver" explicitly (e.g. {"driver": "PLR_inheco", ...}). Omitting it
+#              resolves to 'mock' — see THE MOCK FALLBACK IS A FAILURE MODE.
+# 5. pc_device_connections - Link PC to device (connection_status='active')
+#
+# PLACEHOLDER ADDRESSES MUST BE UN-MATCHABLE
+# Every IP a seed ships un-edited MUST be one that cannot belong to a real host:
+#   - LAN / host addresses: 192.0.2.x  (TEST-NET-1, RFC 5737 — reserved for
+#     documentation, never assigned). Also fine: 198.51.100.x, 203.0.113.x.
+#   - Tailscale: 100.64.0.0 (the CGNAT block's network address, never a host).
+#   - Hostnames: a visibly fake sentinel, e.g. 'TODO-DEVICE-HOST'.
+# NEVER ship 192.168.x.x, 10.x.x.x or a real machine's address as a placeholder.
+# The reason is discovery's failure mode, not tidiness: the node resolves its
+# own device_id by matching local IPs against device_ip_addresses. A placeholder
+# that happens to be some OTHER machine's address resolves the WRONG device --
+# and nothing raises, because the task, log and status managers are best-effort.
+# The node drives the hardware correctly while the dashboard stays empty, which
+# is the worst kind of wrong because it looks like it is working. An address
+# that cannot match fails loudly instead. This also keeps real lab addressing
+# out of the repo.
+#
+# Seed files are INSERT-only and run automatically on FIRST database init only
+# (docker-entrypoint-initdb.d, filename order). Their inserts are guarded by
+# WHERE NOT EXISTS, so re-running one against a populated database changes
+# nothing. Editing a seed therefore fixes new deployments and does NOT touch a
+# database already running — an existing row needs an explicit UPDATE, run by
+# hand against that deployment.
+
+# EXECUTION NODE INSTANTIATION
+
+- Execution Node Instances MUST be selected via DB adapter results.
+- Do NOT hardcode node types, instance IDs, or hostnames.
+- Instantiation logic MUST be centralized (e.g. NodeFactory).
+
+# PC DISCOVERY AND DEVICE BINDING
+
+- At startup, discover devices by matching local IP addresses
+- Discovery flow:
+  1. Get all non-loopback IPv4 addresses on the host
+  2. Query device_ip_addresses for PC entry matching local IP
+  3. Query pc_device_connections for devices linked to that PC
+  4. Filter by is_active=TRUE and connection_status='active'
+- Required tables:
+  - network_pcs (PC registry)
+  - device_ip_addresses (IP-to-PC mapping, device_type='pc')
+  - pc_device_connections (PC-to-device links)
+  - devices (device registry)
+- The API provides /db/devices to return devices for current PC
+- Driver selection uses device.configuration JSONB field
+
+# DB API ENDPOINTS
+
+- /db/status     - Database connection status
+- /db/discovery  - Local IPs and matched PC/device IDs
+- /db/devices    - Devices connected to current PC (includes driver info)
+- /db/nodes      - List ExNode instances known to the DB
+- /db/resources  - Storage locations / resource occupancy for current PC's devices
+- /db/logs       - Query device logs with filters
+- /db/tasks      - Query execution history with filters
+- /db/tasks/{id} - Single task by id (GET); PATCH /db/tasks/{id}/status for manual status updates
+- /db/bootstrap  - Bootstrap local DB entries (development; creates a mock device)
+
+# OTHER CORE API ENDPOINTS
+
+- /health        - Process liveness
+- /ready         - Device-session readiness
+- /status        - Structured node status
+- /info          - System information (Python version, platform)
+- /exnode-types  - List available ExNode Types discovered in the package
+
+# DRIVER SELECTION FROM DATABASE (IMPORTANT)
+
+- The device row is the source of truth: devices.configuration->>'driver'.
+- EVERY device row MUST set configuration.driver explicitly. This is a hard
+  requirement, not a convention — see the fallback below for why.
+- Priority order:
+  1. Explicit 'driver' parameter in API request (an operator's choice)
+  2. 'driver' field in device.configuration JSONB  ← the normal path
+  3. 'mock', with a WARNING log
+- No ExNode Type guesses a driver from the device type. A table that silently
+  supplies a default also masks a row that forgot to name one, and the driver a
+  device uses is a deployment fact that belongs on the device row. No type has
+  such a fallback (the incubator's was removed on 2026-11-11).
+- Checking an explicit driver against the device type, and refusing one that
+  does not fit (one incubator model's driver on another model), is a safeguard,
+  not a guess, and
+  is encouraged.
+- API accepts device_id for auto-selection:
+#   POST /centrifuge/connect {"device_id": 12}
+- Service resolves the driver via resolve_driver() in drivers/__init__.py
+  (centrifuge and the template) or the ExNode Type's own equivalent
+  (incubator: _resolve_driver_and_profile).
+
+# THE MOCK FALLBACK IS A FAILURE MODE, NOT A DEFAULT (CRITICAL)
+
+- Every ExNode Type's resolution chain ENDS at 'mock'. A device row with no
+  configuration.driver therefore gets a SIMULATED driver.
+- A mock driver accepts every command and touches no hardware. The node connects,
+  reports READY, completes unit operations and writes healthy task rows — while
+  the machine does nothing. It looks like success from every direction except the
+  instrument itself, which is what makes it dangerous: a centrifuge that never
+  spins, an incubator that never moves a plate, an arm that never moves.
+- Therefore:
+  - A missing configuration.driver is a MISCONFIGURATION, never an acceptable
+    default. Set it in the seed file.
+  - Code that falls back to 'mock' MUST log a warning naming the device and what
+    to set (see centrifuge/drivers/resolve_driver). Silence here hides the fault
+    for as long as nobody looks at the hardware.
+  - Suppress that warning ONLY on a path that reports which driver would be used
+    rather than one about to drive the device (resolve_driver's warn_on_fallback;
+    api.py's device listing resolves every row on every poll).
+  - A mock MUST be selected deliberately — 'mock' in the device row, an explicit
+    driver in the request, or the simulator flag. Never by omission.
+
+############################################################
+# PROTOCOL ADAPTERS
+############################################################
+
+- Adapters (REST, MCP, SiLA 2, Prefect):
+  - translate requests into Unit Operations
+  - assign priority
+  - MUST NOT change execution semantics
+  - MUST NOT access hardware
+- Adapters are interchangeable and containerizable.
+
+# ADAPTER CONTRACT (LINT-LEVEL)
+- Adapters are PURE TRANSLATORS. Enforce via scripts/lint_adapters.py and code review.
+- Adapters MAY ONLY:
+  - validate input (e.g. Pydantic); reject invalid with 4xx/error
+  - enqueue a UO (invoke exactly one Unit Operation; no retries)
+  - return task ID or cached state (result of UO call or read-only status)
+- Adapters MUST NOT:
+  - retry (breaks priority, bypasses Task Manager, double execution)
+  - batch or combine requests (semantic transformation)
+  - branch on execution outcome (no "if failed then retry", no fallback logic)
+  - add custom timeout/retry handling (timeout is a UO parameter only)
+  - use loops for retry or re-invocation
+- Run: python scripts/lint_adapters.py before merging adapter changes.
+
+# PREFECT ADAPTER (WORKFLOW ORCHESTRATION)
+- Prefect adapter runs in a SEPARATE Docker container (Python 3.11-slim).
+- Version: docker/adapters/prefect/requirements.txt and the prefect extra in
+  pyproject.toml MUST name the same Prefect version (Prefect 2 to 3 has
+  breaking changes). Change both together.
+- REQUIRED peer dep: httpx>=0.27.0  (sync HTTP client for @task functions)
+- Install: pip install -e ".[prefect]"
+- The adapter calls the ExNode REST API over HTTP via ExNodeAPIClient.
+- NEVER import service layer directly from Prefect tasks (adapter contract).
+- Each @task calls exactly ONE REST endpoint (no retries, no fallback inside tasks).
+- Retries are configured on @task(retries=N) at the flow level if needed.
+- Raise ExNodeAPIError on API failure so Prefect marks the task Failed.
+- Flow entry points live in flows/ directory: one flows/<type>_flow.py that
+  calls the ExNode REST API only.
+- Every flow that drives hardware calls _require_a_real_target(device_id,
+  simulator) first, so a run with no device and simulator=False is refused
+  instead of reaching the mock and reporting success.
+- When the deployments are served, the default device_id comes from
+  /db/devices, keeping rows whose category is in categories_for(DEVICE_CATEGORY)
+  (core/database.py), and stays unset unless exactly one row matches. Do not use
+  /db/discovery, which returns one device per PC whatever its type. Worked
+  example: flows/centrifuge_spin_flow.py _default_device_id.
+- `python flows/<type>_flow.py` SERVES the deployments (calls serve()) and
+  needs a Prefect server. For a local run, call the flow function directly.
+- Register the flow in docker/adapters/prefect/start.sh FLOWS and the adapter
+  in tests/conftest.py _PREFECT_ADAPTERS.
+- Docker service: docker/adapters/prefect/Dockerfile (commented out in docker-compose).
+- Env vars: EXNODE_API_URL, PREFECT_API_URL, PREFECT_API_KEY, PREFECT_API_AUTH_STRING.
+- Reference implementation: src/execution_node/ex_node_types/centrifuge/adapters/prefect.py
+- If simulator mode is exposed by an ExNode, Prefect tasks/flows MUST pass `simulator`
+  transparently in the HTTP payload (no local simulation logic in Prefect adapter).
+- Deployment tags policy (every flow):
+  - Every deployment MUST include `device_tag:<id>` and `device_id:<id>` when
+    device_id is known. The dashboard filters runs on `device_id:<id>`.
+  - If device_id is not discoverable at startup, include fallback tag `device_tag:xx`.
+  - Keep tags de-duplicated (case-insensitive).
+  - Runtime task tags can include extra device identity, but deployment-level tags MUST
+    always include `device_tag:*` for filtering in Prefect UI.
+
+# MCP ADAPTER (AI TOOL INTEGRATION)
+- MCP (Model Context Protocol) exposes ExNode operations to AI agents
+- Use FastMCP for minimal boilerplate: pip install fastmcp
+- Generic adapter base: execution_node.adapters.mcp
+- Tools are auto-discovered from ExNode Types
+- Standard MCP tools (auto-generated):
+  - {exnode}_status()
+  - {exnode}_connect()
+  - {exnode}_disconnect()
+  - {exnode}_stop()       (P0 emergency)
+  - {exnode}_{unit_op}()  (for each unit operation)
+- A type's MCP adapter that exposes a stop tool MUST also expose a
+  {exnode}_release_e_stop() tool beside it (the generic base does not generate
+  one; see centrifuge/adapters/mcp.py), so an agent that latches a node can
+  release it.
+- Run server: python -m execution_node.adapters.mcp
+
+# MCP TOOL DOCSTRINGS (CRITICAL)
+- Tool docstrings are used by AI to understand operations
+- ALWAYS include:
+  - Clear description of what the tool does
+  - Typed parameters with descriptions
+  - Return value format
+  - Safety warnings for dangerous operations
+- Example:
+#   @mcp.tool()
+#   def centrifuge_spin(
+#       velocity_percent: int,
+#       time_seconds: int,
+#   ) -> dict:
+#       """
+#       Spin the centrifuge at specified velocity.
+#       
+#       Args:
+#           velocity_percent: Spin speed as percentage (0-100)
+#           time_seconds: Duration in seconds
+#           
+#       Returns:
+#           success: Whether spin completed
+#           message: Status message
+#       """
+#       return service.spin(velocity_percent, time_seconds)
+
+# MCP PRIORITY ASSIGNMENT
+- MCP tools assign P1 (manual) priority by default
+- Emergency stop tools MUST use P0
+- Status queries use P3 (background)
+
+############################################################
+# AGENT-ONLY REPRODUCIBLE BUILD PROTOCOL
+############################################################
+
+- When the user asks to build/update from an example using agent interaction only
+  ("zero-code"), enforce deterministic workflow:
+  1) Capture starting branch + commit SHA.
+  2) State source example and target outputs (backend + UI + Prefect + docs/rules).
+  3) Apply changes in small verifiable batches.
+  4) Run runtime verification commands and report evidence.
+  5) Update docs/rules in the same change set.
+- Required completion evidence:
+  - API health on `/ready` (global endpoint).
+  - ExNode endpoint on `/{exnode}/status` (direct to the API; `/api/{exnode}/status` only via the UI proxy).
+  - UI availability on configured UI port.
+  - Prefect logs show expected deployment names and `device_tag:*` tags.
+  - lint/syntax checks pass for changed files.
+- Agent MUST explicitly report any unverified step; no silent assumptions.
+
+############################################################
+# UI AND CLI RULES
+############################################################
+
+- UI and CLI are equivalent manual control surfaces.
+- UI MUST operate on:
+  - Execution Nodes
+  - Execution States
+  - Unit Operations
+  - Resources
+- UI MUST NOT expose device ports, SDK details, or hardware threads.
+- NEVER show unqualified "Cell" in UI labels.
+
+############################################################
+# DEPLOYMENT MODES AND PORTS
+############################################################
+
+# STANDARD NETWORK PORTS (unique for identification)
+- UI:  8880 (http://hostname:8880)
+- API: 8881 (http://hostname:8881)
+- DB:  5432 (PostgreSQL)
+
+# DEPLOYMENT MODE A: FULL DOCKER
+- Use when: Linux, network devices, cloud deployment
+- All services in Docker containers
+- API service: docker/api/Dockerfile
+- Enable the `api` service in docker-compose.yaml
+
+# DEPLOYMENT MODE B: HOST API
+- Use when: a driver needs the host itself (host-installed vendor software, a
+  USB/serial device, a Windows-only or 32-bit SDK)
+- UI + DB in Docker, API on the host
+- Run API via: uv run uvicorn execution_node.api:app --host 0.0.0.0 --port 8881,
+  or python -m execution_node.ex_node_types.<type> for a main-thread SDK
+- Configure UI: set EXNODE_UI_PROXY_API_HOST=<host-ip> in .env (compose feeds it to the UI container; EXNODE_API_HOST in .env is ignored by the UI)
+
+# UI-API CONNECTION
+- UI proxies /api/* to the API backend via nginx
+- Default: host.docker.internal:8881 (the host)
+- Full-Docker API: the `api` service runs with `network_mode: host` and EXNODE_API_PORT=8881, so it
+  binds the host's :8881 — keep the UI proxy on host.docker.internal:8881 (Linux: the host IP via
+  EXNODE_UI_PROXY_API_HOST). The image's own default of :8000 (docker/api/Dockerfile) applies only
+  if the service is switched to bridged networking with a published port.
+
+# UI UNIT OPERATION CATALOG
+- The generic Unit Operation panel MUST list operations discovered from the active ExNode registry API methods.
+- Operations already wired to dedicated buttons (connect/disconnect/home/stop/switchDriver) SHOULD be excluded from the generic catalog.
+- The generic panel SHOULD focus on not-wired operations (e.g., spin, door_open, door_close, load_plate, unload_plate, park).
+
+# POST REQUEST BODY RULE
+- For POST endpoints backed by BaseUnitOpRequest, clients MUST send JSON even when no custom params are needed.
+- Use `{}` as the minimum valid payload (example: `door_close`).
+
+# REST ADAPTER
+- Use `create_exnode_router` and `ExNodeRouterConfig(exnode_name=...)` for ExNode REST routers.
+
+############################################################
+# CONTAINERIZATION
+############################################################
+
+- Shared services SHOULD be containerized:
+  - database
+  - adapters
+  - API (optional - not for drivers that need the host)
+  - UI
+  - MQTT broker
+- Execution Nodes MAY run:
+  - in containers (network devices)
+  - on the host (host-only vendor SDKs, USB / serial devices)
+- Containerization MUST NOT violate single-executor-thread rule.
+- For a COM/ActiveX SDK: the API MUST run in an interactive Windows session.
+
+############################################################
+# WHEN GIVEN EXAMPLE CODE OR REPOS
+############################################################
+
+- Extract Primitives FIRST.
+- Then define Unit Operations (each UO MUST be decorated with `@unit_operation`).
+- Then integrate with Managers.
+- Parameterize hardware via configuration and database.
+- Do NOT preserve example structure if it violates these rules.
+- Convert scripts into reusable Execution Node Types, not one-off solutions.
+
+############################################################
+# PLATFORM REQUIREMENTS (VENDOR SDKS)
+############################################################
+
+# VERIFY PYTHON ARCHITECTURE
+- A vendor SDK loaded in-process (COM/ActiveX, a DLL) must match the Python
+  interpreter's bit-width; many Windows controls are 32-bit only.
+- ALWAYS verify Python bit-width before loading such an SDK:
+#   import struct
+#   bits = struct.calcsize('P') * 8  # 32 or 64
+- If it does not match the SDK, STOP and ask the user to install a matching
+  Python (python.org has 32-bit Windows installers).
+
+# COM PORT LOCKING
+- Before connecting to COM/Serial devices:
+#   1. Check for existing Python processes: tasklist | findstr python
+#   2. Kill stale processes if needed: taskkill /PID <pid> /F
+- COM ports can only have ONE connection at a time
+- Stale processes will cause "Failed to connect" errors
+
+# PYTHON VERSION COMPATIBILITY
+- pyproject.toml requires-python is >=3.10 (the floor the code needs)
+- Do NOT raise the floor without checking which hosts run it: a host whose
+  vendor SDK needs a 32-bit Python may not have a newer one.
+
+############################################################
+# API STARTUP REQUIREMENTS
+############################################################
+
+# EXECUTOR THREAD
+- The executor MUST be started before any hardware operations
+- Default: the API lifespan handler starts it (api.py):
+#   from execution_node.core.executor import get_executor
+#   executor = get_executor()
+#   executor.start()
+- Main-thread COM stacks: the type's __main__.py installs MainThreadExecutor
+  and the main thread runs it, with uvicorn on a background thread (see
+  EXECUTION MODEL above).
+
+# STATUS ENDPOINTS
+- Status endpoints MUST return gracefully when driver not initialized
+- Do NOT instantiate driver on status queries
+- Return disconnected status if driver is None:
+#   {"state": "disconnected", "message": "Not initialized"}
+
+# QT-BASED SDKS (e.g. QAxWidget for ActiveX)
+- A Qt control needs a QApplication on the thread that runs it. The API does
+  not create one: use the main-thread mode, where the executor IS the main
+  thread, the driver creates the QApplication there, and
+  MainThreadExecutor.drain_queue pumps Qt between jobs.
+
+############################################################
+# DOCUMENTATION UPDATE RULE (MANDATORY)
+############################################################
+
+# WHEN A PROBLEM IS IDENTIFIED AND SOLVED:
+# 1. Update cursor.rules if it's a pattern/rule issue
+# 2. Update relevant docs/ file if it's architectural
+# 3. Update docs/TROUBLESHOOTING.md with:
+#    - Problem description
+#    - Root cause
+#    - Solution
+#    - Prevention steps
+# 4. Update code comments at the fix location
+# 5. Consider adding a unit test for the issue, in the existing area-scoped
+#    test file for the type (e.g. tests/test_incubator_drivers.py). A
+#    second driver for an existing type extends that file; a new type gets
+#    one area file. tests/test_scaffold_template.py and
+#    tests/test_exnode_contracts.py hold the template to the same contracts.
+
+# DOCUMENTATION SHOULD CAPTURE:
+- Common errors and their solutions
+- Platform-specific requirements
+- Setup verification steps
+- Known limitations and workarounds
+
+############################################################
+# EXPLICITLY FORBIDDEN
+############################################################
+
+- Accessing hardware outside the executor thread
+- Concurrent device access
+- Cross-Execution-Node calls
+- Embedding workflow logic inside Execution Nodes
+- UI components tied to specific devices
+- Using ambiguous term "Cell" without qualification
+- Calling create_engine in an ExNode (use the shared database handles)
+- Treating an unreadable device row as "no driver configured" (raise
+  DeviceConfigUnreadable)
+- Ignoring Python architecture (32-bit vs 64-bit)
+- Instantiating drivers in status queries

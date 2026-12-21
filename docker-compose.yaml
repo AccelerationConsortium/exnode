@@ -1,0 +1,167 @@
+# =============================================================================
+# ExNodeFactory Docker Compose
+# =============================================================================
+#
+# Environment: copy env.example to .env next to this file. Compose reads it for
+# ${VAR} substitution (db TZ, UI build args, EXNODE_*, etc.).
+# - After changing POSTGRES_TIMEZONE, VITE_LAB_TIMEZONE, or VITE build-related vars: rebuild UI
+#   e.g. docker compose up -d --build ui
+# - `docker compose config` prints the resolved file (no containers started).
+#
+# =============================================================================
+# 
+# DEPLOYMENT MODES:
+# 
+# 1. FULL DOCKER (Linux, network devices), the default:
+#    - The `api` service runs the API in a container on host networking (:8881)
+#    
+# 2. HOST API (drivers that need the host itself, e.g. a Windows-only SDK):
+#    - Comment out the `api` service
+#    - Run the API on the host (uv run uvicorn ...)
+#    - UI connects to host API via EXNODE_UI_PROXY_API_HOST (default host.docker.internal)
+#
+# PORTS (unique for network identification):
+#    - UI:  8880 (http://hostname:8880)
+#    - API: 8881 (http://hostname:8881)
+#    - DB:  5432 (standard PostgreSQL)
+#
+# =============================================================================
+
+services:
+  # ==========================================================================
+  # LOCAL DATABASE (PostgreSQL)
+  # ==========================================================================
+  db:
+    image: postgres:16-alpine
+    container_name: exnode_db
+    environment:
+      POSTGRES_USER: exnode
+      POSTGRES_PASSWORD: exnode_dev
+      POSTGRES_DB: exnode
+      # Same IANA name as POSTGRES_TIMEZONE in .env (e.g. Europe/Berlin). Do not set POSTGRES_TIMEZONE=auto
+      # when using this image: Linux TZ must be a real zone; use unset + API-only auto-detect instead.
+      TZ: ${POSTGRES_TIMEZONE:-UTC}
+    ports:
+      - "5432:5432"
+    volumes:
+      - exnode_db_data:/var/lib/postgresql/data
+      # Every .sql in db/ runs once on first init, in filename sort order. Keep the
+      # numbered prefixes (01_, 02_, ...) so ordering stays deterministic; gaps are fine.
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U exnode"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================================================
+  # UI (React + Nginx) - ExNodeFactory Control Panel
+  # Port 8880 - Always in Docker
+  # ==========================================================================
+  ui:
+    build:
+      context: ./ui
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: /api
+        # Baked at image build. Defaults to POSTGRES_TIMEZONE so one .env line can drive DB + API + UI;
+        # set VITE_LAB_TIMEZONE to override (e.g. different display zone).
+        # Both unset: empty, and the UI shows the browser's own zone.
+        VITE_LAB_TIMEZONE: ${VITE_LAB_TIMEZONE:-${POSTGRES_TIMEZONE:-}}
+    container_name: exnode_ui
+    ports:
+      - "8880:8080"
+    environment:
+      # Nginx upstream to the FastAPI process (must be reachable FROM this container).
+      # Do NOT reuse EXNODE_API_HOST from .env here: that value is often 0.0.0.0 (bind address)
+      # or a LAN IP that fails from inside Docker → 502 Bad Gateway.
+      # The full-Docker `api` service uses network_mode: host and binds :8881 — the defaults below
+      # already point at it. Only override if you switch `api` to bridged networking.
+      EXNODE_API_HOST: ${EXNODE_UI_PROXY_API_HOST:-host.docker.internal}
+      EXNODE_API_PORT: ${EXNODE_UI_PROXY_API_PORT:-8881}
+    # extra_hosts required for host.docker.internal on Linux
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - db
+    restart: unless-stopped
+
+  # ==========================================================================
+  # REST API (FastAPI) - Port 8881
+  # Enabled by default. Comment this service out when the API runs on the host
+  # instead (deployment mode 2 above).
+  # ==========================================================================
+  api:
+    build:
+      context: .
+      dockerfile: docker/api/Dockerfile
+      args:
+        # Extras to install. The default (api db) suits a node whose drivers need
+        # nothing extra. Incubator nodes: set EXNODE_EXTRAS in .env to
+        #   EXNODE_EXTRAS=api db incubator
+        # Serial hardware also needs the host device node passed through, which
+        # this shared file deliberately does NOT hardcode (would break
+        # `docker compose up` on any board without that device). Add it via a
+        # local, untracked docker-compose.override.yaml on that board instead,
+        # e.g. `devices: ["/dev/ttyUSB0:/dev/ttyUSB0"]` under the api service.
+        EXNODE_EXTRAS: ${EXNODE_EXTRAS:-api db}
+    container_name: exnode_api
+    network_mode: host
+    volumes:
+      # Mount the host .env into the container's working directory (/app). The
+      # app's dotenv loader reads /app/.env, and a vendor SDK that discovers its
+      # credentials from a .env in the process CWD (rather than from compose
+      # `environment:`) finds it there too. Override the host path with ENV_FILE
+      # in .env.
+      - ${ENV_FILE:-./.env}:/app/.env:ro
+    environment:
+      # Defaults to the compose `db` service. For an EXTERNAL DB (e.g. a separate
+      # DB host), set DATABASE_URL in .env:
+      #   DATABASE_URL=postgresql://exnode:PASSWORD@<db-host-ip>:5432/exnode
+      DATABASE_URL: ${DATABASE_URL}
+      EXNODE_API_HOST: 0.0.0.0
+      EXNODE_API_PORT: 8881
+      TZ: ${POSTGRES_TIMEZONE:-UTC}
+    restart: unless-stopped
+
+  # ==========================================================================
+  # PREFECT DEPLOYMENTS (centrifuge flows) - OPTIONAL
+  # Registers flows with the Prefect server and starts serving (polling for runs).
+  # Calls the ExNode REST API over HTTP — never touches hardware directly.
+  #
+  # Requires: Prefect server running; PREFECT_API_URL and PREFECT_API_AUTH_STRING in .env
+  # Uncomment this section when using Prefect for workflow orchestration.
+  # ==========================================================================
+  # prefect_worker:
+  #   build:
+  #     context: .
+  #     dockerfile: docker/adapters/prefect/Dockerfile
+  #   container_name: exnode_prefect
+  #   environment:
+  #     PREFECT_API_URL: ${PREFECT_API_URL:-http://prefect-server:4200/api}
+  #     PREFECT_API_AUTH_STRING: ${PREFECT_API_AUTH_STRING:-}
+  #     PREFECT_API_KEY: ${PREFECT_API_KEY:-}
+  #     EXNODE_API_URL: ${EXNODE_API_URL:-http://host.docker.internal:8881}
+  #   extra_hosts:
+  #     - "host.docker.internal:host-gateway"
+  #   restart: unless-stopped
+
+  # ==========================================================================
+  # MQTT BROKER (Optional - for sensor streaming)
+  # ==========================================================================
+  # mqtt:
+  #   image: eclipse-mosquitto:2
+  #   container_name: exnode_mqtt
+  #   ports:
+  #     - "1883:1883"
+  #     - "9001:9001"
+  #   volumes:
+  #     - ./docker/mqtt/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+  #     - exnode_mqtt_data:/mosquitto/data
+
+volumes:
+  exnode_db_data:
+
+networks:
+  default:
+    name: exnode_network
